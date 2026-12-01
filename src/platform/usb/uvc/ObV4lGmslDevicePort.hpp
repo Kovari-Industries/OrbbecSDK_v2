@@ -101,6 +101,10 @@ struct V4lDeviceHandleGmsl {
     std::shared_ptr<V4lDeviceInfoGmsl>                     info;
     int                                                    fd;
     std::array<V4L2FrameBufferGmsl, MAX_BUFFER_COUNT_GMSL> buffers;
+    // How the video buffers are held (chooseCaptureMemory): V4L2_MEMORY_MMAP (kernel
+    // buffers, cached for the CPU when nonCoherent) or V4L2_MEMORY_USERPTR (ours).
+    uint32_t videoMemory = V4L2_MEMORY_MMAP;
+    bool     nonCoherent = false;
 
     std::shared_ptr<V4lDeviceInfoGmsl>                     metadataInfo;
     int                                                    metadataFd;
