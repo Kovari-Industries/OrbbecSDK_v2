@@ -60,6 +60,47 @@ int xioctlGmsl(int fh, unsigned long request, void *arg) {
     return ret;
 }
 
+// Capture memory for the video buffers. The VI's default MMAP buffers are DMA-coherent,
+// i.e. uncached for the CPU on Orin: copying a 1280x800 frame out of one took ~2 ms and
+// was a quarter of the Orbbec node's CPU on jetson-107 (perf, 2026-11-30). In order:
+//   mmap_cached  kernel buffers mapped cached (V4L2_MEMORY_FLAG_NON_COHERENT); the kernel
+//                makes the CPU's view valid at each DQBUF
+//   userptr      page-aligned buffers of ours in ordinary cached memory
+//   mmap         the old behaviour
+// OB_GMSL_CAPTURE_MEMORY=auto|mmap_cached|userptr|mmap picks one (auto: the first the
+// queue supports); a choice the queue refuses falls back to mmap.
+enum class GmslCaptureMemory { Mmap, MmapCached, UserPtr };
+
+static const char *gmslCaptureMemoryName(GmslCaptureMemory m) {
+    return m == GmslCaptureMemory::MmapCached ? "mmap_cached" : m == GmslCaptureMemory::UserPtr ? "userptr" : "mmap";
+}
+
+static GmslCaptureMemory chooseCaptureMemory(int fd, const std::string &name) {
+    const char *env  = std::getenv("OB_GMSL_CAPTURE_MEMORY");
+    std::string want = env ? env : "auto";
+    // REQBUFS with count 0 frees nothing that exists yet and reports the queue's capabilities.
+    struct v4l2_requestbuffers req = {};
+    req.count                      = 0;
+    req.type                       = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory                     = V4L2_MEMORY_MMAP;
+    uint32_t caps                  = 0;
+    if(xioctlGmsl(fd, VIDIOC_REQBUFS, &req) == 0) {
+        caps = req.capabilities;
+    }
+    const bool cached  = caps & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS;
+    const bool userptr = caps & V4L2_BUF_CAP_SUPPORTS_USERPTR;
+    GmslCaptureMemory got = GmslCaptureMemory::Mmap;
+    if(want == "mmap_cached" ? cached : want == "userptr" ? false : want == "auto" && cached) {
+        got = GmslCaptureMemory::MmapCached;
+    }
+    else if(want == "userptr" ? userptr : want == "auto" && userptr) {
+        got = GmslCaptureMemory::UserPtr;
+    }
+    LOG_INFO("GMSL {} capture memory: {} (asked {}, queue caps 0x{:x}: cache hints {}, userptr {})", name, gmslCaptureMemoryName(got), want, caps,
+             cached ? "yes" : "no", userptr ? "yes" : "no");
+    return got;
+}
+
 int         devPid    = 0;
 std::string devSn     = "";
 std::string devAsicSn = "";
@@ -650,7 +691,7 @@ void ObV4lGmslDevicePort::captureLoop(std::shared_ptr<V4lDeviceHandleGmsl> devHa
             v4l2_buffer buf = {};
             memset(&buf, 0, sizeof(buf));
             buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            buf.memory = USE_MEMORY_MMAP ? V4L2_MEMORY_MMAP : V4L2_MEMORY_USERPTR;
+            buf.memory = devHandle->videoMemory;
             xioctlGmsl(devHandle->fd, VIDIOC_QBUF, &buf);
         }
 
@@ -731,7 +772,7 @@ void ObV4lGmslDevicePort::captureLoop(std::shared_ptr<V4lDeviceHandleGmsl> devHa
                 v4l2_buffer buf = {};
                 memset(&buf, 0, sizeof(buf));
                 buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-                buf.memory = USE_MEMORY_MMAP ? V4L2_MEMORY_MMAP : V4L2_MEMORY_USERPTR;
+                buf.memory = devHandle->videoMemory;
                 // reader buffer
                 if(xioctlGmsl(devHandle->fd, VIDIOC_DQBUF, &buf) < 0) {
                     LOG_INTVL(LOG_INTVL_OBJECT_TAG + "captureLoop", 5000, spdlog::level::err, "devHandle->fd VIDIOC_DQBUF failed, {}, {}", strerror(errno),
@@ -1086,20 +1127,39 @@ void ObV4lGmslDevicePort::startStream(std::shared_ptr<const StreamProfile> profi
     }
 #endif
 
+    GmslCaptureMemory memory = chooseCaptureMemory(devHandle->fd, devHandle->info->name);
     struct v4l2_requestbuffers req = {};
     req.count                      = MAX_BUFFER_COUNT_GMSL;
     req.type                       = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    req.memory                     = USE_MEMORY_MMAP ? V4L2_MEMORY_MMAP : V4L2_MEMORY_USERPTR;
-    if(xioctlGmsl(devHandle->fd, VIDIOC_REQBUFS, &req) < 0) {
+    req.memory                     = memory == GmslCaptureMemory::UserPtr ? V4L2_MEMORY_USERPTR : V4L2_MEMORY_MMAP;
+    req.flags                      = memory == GmslCaptureMemory::MmapCached ? V4L2_MEMORY_FLAG_NON_COHERENT : 0;
+    int reqResult                  = xioctlGmsl(devHandle->fd, VIDIOC_REQBUFS, &req);
+    if(memory == GmslCaptureMemory::MmapCached && reqResult == 0 && !(req.flags & V4L2_MEMORY_FLAG_NON_COHERENT)) {
+        // The queue cleared the flag: these buffers are coherent (uncached) after all.
+        LOG_WARN("GMSL {} capture memory: the queue refused non-coherent buffers; plain mmap", devHandle->info->name);
+        memory = GmslCaptureMemory::Mmap;
+    }
+    if(reqResult < 0 && memory != GmslCaptureMemory::Mmap) {
+        LOG_WARN("GMSL {} capture memory: {} refused ({}); plain mmap", devHandle->info->name, gmslCaptureMemoryName(memory), strerror(errno));
+        memory     = GmslCaptureMemory::Mmap;
+        req        = {};
+        req.count  = MAX_BUFFER_COUNT_GMSL;
+        req.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        req.memory = V4L2_MEMORY_MMAP;
+        reqResult  = xioctlGmsl(devHandle->fd, VIDIOC_REQBUFS, &req);
+    }
+    if(reqResult < 0) {
         auto err = errno;
         stopStream(devHandle);
         THROW_IO_EXCEPTION("Failed to request buffers!" + devHandle->info->name + ", " + strerror(err));
     }
+    devHandle->videoMemory = req.memory;
+    devHandle->nonCoherent = memory == GmslCaptureMemory::MmapCached;
     for(uint32_t i = 0; i < req.count && i < MAX_BUFFER_COUNT_GMSL; i++) {
         struct v4l2_buffer buf = {};
         memset(&buf, 0, sizeof(buf));
         buf.type   = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        buf.memory = USE_MEMORY_MMAP ? V4L2_MEMORY_MMAP : V4L2_MEMORY_USERPTR;
+        buf.memory = devHandle->videoMemory;
         buf.index  = i;
         if(xioctlGmsl(devHandle->fd, VIDIOC_QUERYBUF, &buf) < 0) {
             auto err = errno;
@@ -1107,25 +1167,32 @@ void ObV4lGmslDevicePort::startStream(std::shared_ptr<const StreamProfile> profi
             THROW_IO_EXCEPTION("Failed to query buffer!" + devHandle->info->name + ", " + strerror(err));
         }
 
-        if(USE_MEMORY_MMAP) {
+        if(devHandle->videoMemory == V4L2_MEMORY_USERPTR) {
+            // Page-aligned and page-rounded, at least the format's image size.
+            const uint32_t page   = 4096;
+            const uint32_t need   = std::max<uint32_t>(buf.length, fmt.fmt.pix.sizeimage);
+            const uint32_t length = (need + page - 1) / page * page;
+            void          *mem    = nullptr;
+            if(posix_memalign(&mem, page, length) != 0) {
+                mem = nullptr;
+            }
+            devHandle->buffers[i].ptr    = static_cast<uint8_t *>(mem);
+            devHandle->buffers[i].length = length;
+            if(!mem) {
+                auto err = errno;
+                stopStream(devHandle);
+                THROW_IO_EXCEPTION("Failed to allocate a capture buffer!" + devHandle->info->name + ", " + strerror(err));
+            }
+            memset(mem, 0, length);
+            buf.m.userptr = reinterpret_cast<unsigned long>(mem);
+            buf.length    = length;
+        }
+        else {
             devHandle->buffers[i].ptr    = (uint8_t *)mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, devHandle->fd, buf.m.offset);
             devHandle->buffers[i].length = buf.length;
             if(devHandle->buffers[i].ptr == MAP_FAILED) {
                 LOG_ERROR(" mmap, errnoStr:{}, errno:{}, line:{} ", strerror(errno), errno, __LINE__);
             }
-        }
-        else {
-            uint8_t  md_extra            = (V4L2_BUF_TYPE_VIDEO_CAPTURE == buf.type) ? MAX_META_DATA_SIZE : 0;
-            uint32_t _length             = buf.length + md_extra;
-            devHandle->buffers[i].ptr    = static_cast<uint8_t *>(malloc(_length));
-            devHandle->buffers[i].length = _length;
-
-            if(!devHandle->buffers[i].ptr) {
-                LOG_ERROR(" User_p allocation failed!, errnoStr:{}, errno:{}, line:{} ", strerror(errno), errno, __LINE__);
-            }
-            memset(devHandle->buffers[i].ptr, 0, _length);
-
-            buf.m.userptr = reinterpret_cast<unsigned long>(devHandle->buffers[i].ptr);
         }
 
         if(xioctlGmsl(devHandle->fd, VIDIOC_QBUF, &buf) < 0) {
@@ -1204,7 +1271,7 @@ void ObV4lGmslDevicePort::stopStream(std::shared_ptr<V4lDeviceHandleGmsl> devHan
         // cleanup
         for(uint32_t i = 0; i < MAX_BUFFER_COUNT_GMSL; i++) {
             if(devHandle->buffers[i].ptr) {
-                if(USE_MEMORY_MMAP) {
+                if(devHandle->videoMemory != V4L2_MEMORY_USERPTR) {
                     munmap(devHandle->buffers[i].ptr, devHandle->buffers[i].length);
                     devHandle->buffers[i].ptr    = nullptr;
                     devHandle->buffers[i].length = 0;
